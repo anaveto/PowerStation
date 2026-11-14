@@ -1,20 +1,20 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use tokio::{
     fs,
     sync::mpsc::{channel, Sender},
-    time::interval,
+    time::{interval, MissedTickBehavior},
 };
 
 /// How often GPU metrics should be collected from running processes
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(1000);
 
-/// Identifier of a DRM client
-type DrmClientId = u16;
+/// Identifier of a DRM client (a 64-bit counter in the kernel)
+type DrmClientId = u64;
 
 /// Commands that can be sent to a running monitor
 #[derive(Debug)]
@@ -67,6 +67,8 @@ impl IntelMonitorGPU {
         tokio::task::spawn(async move {
             log::debug!("Intel GPU Monitor started");
             let mut sample_interval = interval(SAMPLE_INTERVAL);
+            // A scan that overruns the interval must not be followed by catch-up scans
+            sample_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     cmd = rx.recv() => {
@@ -188,132 +190,119 @@ impl IntelMonitorGPU {
 
     /// Collect GPU client metrics for every currently running process
     async fn collect_metrics_drm_clients(&mut self) -> Result<(), std::io::Error> {
-        // Loop through all running procs
-        let mut current_clients = HashSet::new();
-        let mut proc_dir = fs::read_dir("/proc").await?;
-        while let Ok(Some(entry)) = proc_dir.next_entry().await {
-            let Ok(file_type) = entry.file_type().await else {
-                continue;
-            };
-            if !file_type.is_dir() {
-                continue;
-            }
-
-            // Loop through every fd and look for a DRM handle
-            let pid_path = entry.path();
-            let fd_path = pid_path.join("fd");
-            let Ok(mut fd_dir) = fs::read_dir(fd_path).await else {
-                continue;
-            };
-            let mut pid_current_clients = HashSet::new();
-            while let Ok(Some(entry)) = fd_dir.next_entry().await {
-                let Ok(file_type) = entry.file_type().await else {
-                    continue;
-                };
-                if !file_type.is_symlink() {
-                    continue;
-                }
-                let Ok(target_path) = fs::read_link(entry.path()).await else {
-                    continue;
-                };
-                let Some(target_path_str) = target_path.as_os_str().to_str() else {
-                    continue;
-                };
-                if !target_path_str.starts_with("/dev/dri") {
-                    continue;
-                }
-                let Some(device_name) = target_path.file_name() else {
-                    continue;
-                };
-                let device_name = device_name.to_string_lossy();
-
-                // The device name (e.g. renderD128), should exist as a DRM device
-                // for this card.
-                let device_path = self.card_path.join(format!("device/drm/{device_name}"));
-                if !device_path.exists() {
-                    continue;
-                }
-
-                // Read the fdinfo for this file descriptor
-                let fd_name = entry.file_name().to_string_lossy().to_string();
-                let fdinfo_path = pid_path.join("fdinfo").join(fd_name);
-                let Ok(fdinfo) = fs::read_to_string(fdinfo_path).await else {
-                    continue;
-                };
-                let lines = fdinfo.split("\n");
-                let mut client_id = None;
-                let mut cycles_rcs = None;
-                let mut cycles_total_rcs = None;
-                for line in lines {
-                    if !line.starts_with("drm-") {
-                        continue;
-                    }
-                    if line.starts_with("drm-client-id:") {
-                        let parts = line.split(":");
-                        let Some(last) = parts.last() else {
-                            continue;
-                        };
-                        let value = last.trim();
-                        client_id = Some(value.parse().unwrap());
-                    }
-                    if line.starts_with("drm-cycles-rcs:") {
-                        let parts = line.split(":");
-                        let Some(last) = parts.last() else {
-                            continue;
-                        };
-                        let value = last.trim();
-                        cycles_rcs = Some(value.parse().unwrap());
-                    }
-                    if line.starts_with("drm-total-cycles-rcs:") {
-                        let parts = line.split(":");
-                        let Some(last) = parts.last() else {
-                            continue;
-                        };
-                        let value = last.trim();
-                        cycles_total_rcs = Some(value.parse().unwrap());
-                    }
-                    if client_id.is_some() && cycles_rcs.is_some() && cycles_total_rcs.is_some() {
-                        break;
-                    }
-                }
-                let (Some(client_id), Some(cycles_rcs), Some(cycles_total_rcs)) =
-                    (client_id, cycles_rcs, cycles_total_rcs)
-                else {
-                    continue;
-                };
-
-                // Skip storing metrics if we have already processed the client id
-                // for this pid.
-                if pid_current_clients.contains(&client_id) {
-                    continue;
-                }
-
-                current_clients.insert(client_id);
-                pid_current_clients.insert(client_id);
-                self.metrics
-                    .entry(client_id)
-                    .and_modify(|entry| entry.push_rcs_sample(cycles_rcs, cycles_total_rcs))
-                    .or_insert({
-                        let mut samples = MetricSamples::default();
-                        samples.push_rcs_sample(cycles_rcs, cycles_total_rcs);
-                        samples
-                    });
-            }
-        }
+        // The scan makes a syscall for every open file descriptor on the system,
+        // so it runs as one blocking task rather than one task per file operation.
+        let card_path = self.card_path.clone();
+        let samples = tokio::task::spawn_blocking(move || scan_drm_clients(&card_path))
+            .await
+            .map_err(std::io::Error::other)??;
 
         // Remove any client metrics that no longer exist
-        let mut clients_to_remove = vec![];
-        for client_id in self.metrics.keys() {
-            if !current_clients.contains(client_id) {
-                clients_to_remove.push(*client_id);
-            }
-        }
-        for client_id in clients_to_remove {
-            self.metrics.remove(&client_id);
+        self.metrics
+            .retain(|client_id, _| samples.contains_key(client_id));
+        for (client_id, (cycles_rcs, cycles_total_rcs)) in samples {
+            self.metrics
+                .entry(client_id)
+                .or_default()
+                .push_rcs_sample(cycles_rcs, cycles_total_rcs);
         }
 
         Ok(())
     }
+}
+
+/// Read the RCS cycle counters of every DRM client of the given card from
+/// /proc/<pid>/fdinfo. A client shared by several fds or processes is read once.
+fn scan_drm_clients(
+    card_path: &Path,
+) -> Result<HashMap<DrmClientId, (u64, u64)>, std::io::Error> {
+    let mut clients = HashMap::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+
+        // Loop through every fd and look for a DRM handle
+        let pid_path = entry.path();
+        let Ok(fd_dir) = std::fs::read_dir(pid_path.join("fd")) else {
+            continue;
+        };
+        for entry in fd_dir {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_symlink() {
+                continue;
+            }
+            let Ok(target_path) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            let Some(target_path_str) = target_path.as_os_str().to_str() else {
+                continue;
+            };
+            if !target_path_str.starts_with("/dev/dri") {
+                continue;
+            }
+            let Some(device_name) = target_path.file_name() else {
+                continue;
+            };
+            let device_name = device_name.to_string_lossy();
+
+            // The device name (e.g. renderD128), should exist as a DRM device
+            // for this card.
+            let device_path = card_path.join(format!("device/drm/{device_name}"));
+            if !device_path.exists() {
+                continue;
+            }
+
+            // Read the fdinfo for this file descriptor
+            let fdinfo_path = pid_path.join("fdinfo").join(entry.file_name());
+            let Ok(fdinfo) = std::fs::read_to_string(fdinfo_path) else {
+                continue;
+            };
+            let Some((client_id, cycles_rcs, cycles_total_rcs)) = parse_fdinfo(&fdinfo) else {
+                continue;
+            };
+            clients
+                .entry(client_id)
+                .or_insert((cycles_rcs, cycles_total_rcs));
+        }
+    }
+
+    Ok(clients)
+}
+
+/// Parse the client id and RCS cycle counters from a DRM fdinfo file
+fn parse_fdinfo(fdinfo: &str) -> Option<(DrmClientId, u64, u64)> {
+    let mut client_id = None;
+    let mut cycles_rcs = None;
+    let mut cycles_total_rcs = None;
+    for line in fdinfo.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "drm-client-id" => client_id = value.parse().ok(),
+            "drm-cycles-rcs" => cycles_rcs = value.parse().ok(),
+            "drm-total-cycles-rcs" => cycles_total_rcs = value.parse().ok(),
+            _ => continue,
+        }
+        if client_id.is_some() && cycles_rcs.is_some() && cycles_total_rcs.is_some() {
+            break;
+        }
+    }
+
+    Some((client_id?, cycles_rcs?, cycles_total_rcs?))
 }
 
 #[derive(Default, Debug)]
